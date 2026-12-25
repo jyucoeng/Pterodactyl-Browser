@@ -24,6 +24,7 @@ load_env() {
 echo_env_vars() {
 	export ARGO_AUTH="${ARGO_AUTH:-''}"
 	export CM_PASS="${CM_PASS:-Ww112211}"
+	export CM_USER="${CM_USER:-chromium}"
 	export CM_PORT="${CM_PORT:-9020}"
 	VNC_RES="${VNC_RES:-720x1280}"
 	VNC_DEPTH="${VNC_DEPTH:-16}"
@@ -143,6 +144,7 @@ run_remote() {
 
 	_CM_PORT="${CM_PORT:-9020}"
 	_CM_PASS="${CM_PASS:-}"
+	_CM_USER="${CM_USER:-chromium}"
 
 	INNER_SCRIPT_PATH="${PROOT_DIR}/rootfs/root/runchrome_runit.sh"
 
@@ -153,6 +155,7 @@ set -eu
 MODE="$1"
 CM_PORT="${CM_PORT:-9020}"
 CM_PASS="${CM_PASS:-Ww112211}"
+CM_USER="${CM_USER:-chromium}"
 
 # ==================== ✅ 新增读取环境变量 ====================
 VNC_RES="${VNC_RES:-720x1280}"
@@ -175,7 +178,7 @@ generate_caddy_config() {
     not path /websockify*
   }
   basicauth @protected {
-    admin $HASH
+    $CM_USER $HASH
   }
   root * $1/novnc
   file_server
@@ -184,7 +187,7 @@ generate_caddy_config() {
   }
 }
 EOF
-  echo "✅ Caddyfile 已生成，端口 $CM_PORT，用户名 admin"
+  echo "✅ Caddyfile 已生成，端口 $CM_PORT，用户名 $CM_USER"
 }
 
 enable_autoconnect() {
