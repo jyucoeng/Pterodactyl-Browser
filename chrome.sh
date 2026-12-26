@@ -38,9 +38,30 @@ echo_env_vars() {
 # proot 环境初始化
 # ============================================================
 setgamehostproot() {
-	mkdir -p /home/container/.tmp
-	cd /home/container/.tmp
-	source <(curl -LsS https://gbjs.serv00.net/sh/alpineproot322.sh)
+	local AD=/home/container/.tmp/alpine
+	mkdir -p "$AD/rootfs" "$AD/tmps"
+	if [ ! -x "$AD/proot" ] && [ -f /home/container/proot-v5.3.0-x86_64-static ]; then
+		cp -f /home/container/proot-v5.3.0-x86_64-static "$AD/proot" && chmod +x "$AD/proot"
+	fi
+	if [ ! -f "$AD/rootfs/etc/os-release" ] || [ ! -d "$AD/rootfs/root" ]; then
+		rm -rf "$AD/rootfs"
+		mkdir -p "$AD/rootfs"
+		if [ -f /home/container/alpine-minirootfs-3.22.0-x86_64.tar.gz ]; then
+			echo "📦 解压本地 Alpine rootfs..."
+			tar -xzf /home/container/alpine-minirootfs-3.22.0-x86_64.tar.gz -C "$AD/rootfs"
+		fi
+	fi
+	[ -d "$AD/rootfs/root" ] || mkdir -p "$AD/rootfs/root"
+	[ -f "$AD/rootfs/root/.profile" ] || touch "$AD/rootfs/root/.profile"
+	grep -q 'HISTFILE' "$AD/rootfs/root/.profile" 2>/dev/null || echo "export HISTFILE=/dev/null" >> "$AD/rootfs/root/.profile"
+	[ -f "$AD/tmps/hosts" ] || { cp /etc/hosts "$AD/tmps/hosts" 2>/dev/null && chmod +w "$AD/tmps/hosts"; }
+	if [ ! -x "$AD/proot" ] || [ ! -f "$AD/rootfs/etc/os-release" ]; then
+		echo "⚠️ 本地 rootfs/proot 缺失，回退在线初始化"
+		cd /home/container/.tmp
+		source <(curl -LsS https://gbjs.serv00.net/sh/alpineproot322.sh)
+	fi
+	export PROOT_DIR="$AD"
+	export PROOT_TMP_DIR="$AD/tmps"
 }
 
 # ============================================================
@@ -119,8 +140,12 @@ run_remote() {
 	if [ -z "${PROOT_DIR}" ]; then
 		source /home/container/.bashrc 2>/dev/null || true
 	fi
-	if [ -z "${PROOT_DIR}" ] || [ ! -d "${PROOT_DIR}" ] || [ ! -x "${PROOT_DIR}/proot" ] || [ ! -d "${PROOT_DIR}/rootfs/root" ]; then
+	if [ -z "${PROOT_DIR}" ] || [ ! -d "${PROOT_DIR}" ] || [ ! -x "${PROOT_DIR}/proot" ] || [ ! -d "${PROOT_DIR}/rootfs/root" ] || [ ! -f "${PROOT_DIR}/rootfs/etc/os-release" ]; then
 		setgamehostproot
+	fi
+	if [ ! -x "${PROOT_DIR}/proot" ] || [ ! -f "${PROOT_DIR}/rootfs/etc/os-release" ]; then
+		echo "❌ proot/rootfs 初始化失败，终止"
+		return 1
 	fi
 
 	if [ "$1" = "start" ]; then
@@ -183,7 +208,7 @@ generate_caddy_config() {
   root * $1/novnc
   file_server
   handle_path /websockify* {
-    reverse_proxy localhost:5902
+    reverse_proxy 127.0.0.1:5902
   }
 }
 EOF
@@ -243,6 +268,9 @@ start_services() {
   mkdir -p "$PWD/.cache"
   sed -i "1a export TMPDIR=$PWD/.cache" /etc/service/chromium-browser/run
   sed -i "1a export DISPLAY=:1" /etc/service/chromium-browser/run
+  # 给 Chromium 预置 Google（首次打开不再出现欢迎页/搜索栏劫持），并允许在容器内直接访问外网
+  mkdir -p "/config/.config/chromium/Default"
+  printf '{"session":{"restore_on_startup":5,"startup_urls":["https://www.google.com/"]}}' > "/config/.config/chromium/Default/Preferences" 2>/dev/null || true
 
   basedir=$(pwd)
   if [ ! -f "./novnc/index.html" ] && [ ! -f "./novnc/vnc.html" ]; then
@@ -267,21 +295,13 @@ start_services() {
     enable_autoconnect index.html
     sed -i 's/UI.initSetting("resize".*/UI.initSetting("resize","scale");/' index.html || true
   fi
+  # 让 noVNC 自动连到 Cloudflare 同源 /websockify 路径，不需要面板填 host/port
+  if [ -f "index.html" ]; then
+    sed -i '/defaults\["autoconnect"\] = true;/c\defaults["autoconnect"] = true; defaults["path"] = "websockify"; defaults["encrypt"] = (location.protocol === "https:");' index.html || true
+  fi
   wwwdir=$(pwd)
 
-  if [ -z "$CM_PASS" ]; then
-    export SERVICECMD="websockify --web ${wwwdir} ${CM_PORT} localhost:5901"
-    (curl -LsSk https://gbjs.serv00.net/sh/runit.sh) | sh -s add
-    echo "✅ noVNC 已就绪，访问: http://0.0.0.0:${CM_PORT}/index.html"
-  else
-    export SERVICECMD="websockify 5902 localhost:5901"
-    (curl -LsSk https://gbjs.serv00.net/sh/runit.sh) | sh -s add
-    apk add --no-cache caddy
-    generate_caddy_config $basedir
-    export SERVICECMD="caddy run --config ${basedir}/Caddyfile"
-    (curl -LsSk https://gbjs.serv00.net/sh/runit.sh) | sh -s add
-    echo "✅ noVNC 已就绪，访问: http://0.0.0.0:${CM_PORT}/index.html"
-  fi
+  echo "✅ noVNC 文件已就绪: ${wwwdir}（由宿主代理端口 ${CM_PORT} 提供）"
 }
 
 stop_services() {
@@ -311,7 +331,7 @@ INNEREOF
 
 	PROOT_STARTED=1 nohup ./proot -S ./rootfs -b /proc -b /sys -w "$PROOT_DIR" --cwd=/root \
 		-b /etc/resolv.conf:/etc/resolv.conf \
-		-b "$PROOT_TMP_DIR/hosts":/etc/hosts /bin/sh -c "
+		-b "$PROOT_TMP_DIR/hosts":/etc/hosts -b "${PROOT_DIR}:/mnt/host" /bin/sh -c "
 		export PATH=/sbin:/bin:/usr/bin:/usr/sbin:/usr/local/bin:/usr/local/sbin
 		export HOME='/config'
 		export TMPDIR='\$HOME/tmp'
@@ -319,16 +339,14 @@ INNEREOF
 		echo 'export TMPDIR=\"/config/tmp\"' >> /root/.bashrc
 		[ -d \$TMPDIR ] || mkdir -p \$TMPDIR
 		[ -d \$HOME ]   || mkdir -p \$HOME
+		export PROOT_STARTED=1
 		command -v curl >/dev/null 2>&1 || apk add --no-cache curl bash
-		sh /root/runchrome_runit.sh \"$1\" 2>&1
-		i=0
-		while [ "$i" -lt 60 ]; do
-			if curl -sSI -m 2 "http://127.0.0.1:\${CM_PORT:-9020}/index.html" 2>/dev/null | grep -q 'HTTP/1.1'; then
-				break
-			fi
-			i=$((i + 1))
+		[ -d /etc/service ] || mkdir -p /etc/service
+		if ! ps aux | grep -v grep | grep -qw runsvdir; then
+			setsid nohup /sbin/tini -s -- runsvdir /etc/service >/dev/null 2>&1 &
 			sleep 1
-		done
+		fi
+		sh /root/runchrome_runit.sh \"$1\" 2>&1
 		echo '__CHROME_DONE__'
 		exec sleep infinity
 		" > /tmp/cm_pipe 2>&1 &
@@ -349,6 +367,193 @@ INNEREOF
 			echo "🛡  SOCKS5 代理: 127.0.0.1:${GOST_PORT}（无需密码）"
 		fi
 		echo "🌐 noVNC 访问端口: ${_CM_PORT}"
+		# 宿主容器直接提供 noVNC（proot 内 Go 程序路径翻译失效，改由 Python 代理）
+		cat > "${PROOT_DIR}/rootfs/root/host_novnc_proxy.py" <<'PYEOF'
+#!/usr/bin/env python3
+import base64, hashlib, hmac, http.server, os, select, socket, struct, sys
+
+WWW_DIR = sys.argv[1]
+LISTEN_PORT = int(sys.argv[2])
+VNC_HOST, VNC_PORT = "127.0.0.1", int(sys.argv[3])
+AUTH_USER = os.environ.get("CM_USER", "chromium")
+AUTH_PASS = os.environ.get("CM_PASS", "")
+
+SKIP_DIRS = {".git", ".github", "tests", "docs", "po", "snap"}
+
+def load_site(root):
+    site = {}
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
+        for fn in filenames:
+            fp = os.path.join(dirpath, fn)
+            rel = os.path.relpath(fp, root).replace(os.sep, "/")
+            try:
+                with open(fp, "rb") as f:
+                    site[rel] = f.read()
+            except Exception:
+                pass
+    return site
+
+SITE = load_site(WWW_DIR)
+sys.stderr.write("[host-novnc] boot WWW_DIR=%r cwd=%r files=%d bytes=%d has_index=%s\n" % (
+    WWW_DIR, os.getcwd(), len(SITE), sum(len(v) for v in SITE.values()), "index.html" in SITE))
+
+MIME = {
+    ".html": "text/html; charset=utf-8",
+    ".js": "application/javascript; charset=utf-8",
+    ".mjs": "application/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".json": "application/json; charset=utf-8",
+    ".png": "image/png",
+    ".svg": "image/svg+xml",
+    ".ico": "image/x-icon",
+    ".woff2": "font/woff2",
+    ".woff": "font/woff",
+    ".ttf": "font/ttf",
+    ".txt": "text/plain; charset=utf-8",
+}
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, fmt, *args):
+        sys.stderr.write("[host-novnc] " + (fmt % args) + "\n")
+    def check_auth(self):
+        if not AUTH_PASS: return True
+        h = self.headers.get("Authorization", "")
+        if not h.startswith("Basic "): return False
+        try:
+            u,p = base64.b64decode(h[6:]).decode("utf-8","replace").split(":",1)
+        except Exception: return False
+        return hmac.compare_digest(u,AUTH_USER) and hmac.compare_digest(p,AUTH_PASS)
+    def deny(self):
+        body=b"401 Unauthorized\n"
+        self.send_response(401); self.send_header("WWW-Authenticate",'Basic realm="restricted"')
+        self.send_header("Content-Length",str(len(body))); self.end_headers(); self.wfile.write(body)
+    def do_HEAD(self): self.serve(True)
+    def do_GET(self): self.serve(False)
+    def serve(self, head_only):
+        if not self.check_auth(): self.deny(); return
+        path=self.path.split("?",1)[0]
+        if path.startswith("/websockify"): return self.websocket()
+        if path=="/": path="/index.html"
+        rel = path.lstrip("/")
+        data = SITE.get(rel)
+        if data is None:
+            self.send_error(404); return
+        ext = os.path.splitext(rel)[1].lower()
+        ct = MIME.get(ext, "application/octet-stream")
+        self.send_response(200); self.send_header("Content-Type",ct); self.send_header("Content-Length",str(len(data))); self.end_headers()
+        if not head_only: self.wfile.write(data)
+
+    def _send_ws(self, payload, opcode=0x2):
+        n=len(payload)
+        if n < 126: hdr=bytes([0x80|opcode, n])
+        elif n < 65536: hdr=bytes([0x80|opcode, 126])+struct.pack("!H", n)
+        else: hdr=bytes([0x80|opcode, 127])+struct.pack("!Q", n)
+        self.connection.sendall(hdr+payload)
+
+    def websocket(self):
+        key = self.headers.get("Sec-WebSocket-Key", "")
+        if not key:
+            self.send_error(400); return
+        accept = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+        try:
+            s = socket.create_connection((VNC_HOST, VNC_PORT), timeout=10)
+        except Exception:
+            self.send_error(502, "VNC upstream unreachable"); return
+        s.settimeout(None)
+        resp = ("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: "+accept+"\r\n\r\n").encode()
+        self.connection.sendall(resp)
+        self.connection.setblocking(False); s.setblocking(False)
+        self.close_connection = True
+        buf = b""
+        try:
+            while True:
+                r,_,_ = select.select([self.connection, s], [], [], 30)
+                if not r:
+                    try: self._send_ws(b"", 0x9)
+                    except Exception: return
+                    continue
+                for fd in r:
+                    if fd is s:
+                        try: d = s.recv(65536)
+                        except Exception: return
+                        if not d: return
+                        self._send_ws(d, 0x2)
+                    else:
+                        try: d = self.connection.recv(65536)
+                        except Exception: return
+                        if not d: return
+                        buf += d
+                        while len(buf) >= 2:
+                            b0, b1 = buf[0], buf[1]
+                            op = b0 & 0x0f
+                            masked = b1 & 0x80; ln = b1 & 0x7f; off = 2
+                            if ln == 126:
+                                if len(buf) < 4: break
+                                ln = struct.unpack("!H", buf[2:4])[0]; off = 4
+                            elif ln == 127:
+                                if len(buf) < 10: break
+                                ln = struct.unpack("!Q", buf[2:10])[0]; off = 10
+                            mask = None
+                            if masked:
+                                if len(buf) < off + 4: break
+                                mask = buf[off:off+4]; off += 4
+                            if len(buf) < off + ln: break
+                            payload = buf[off:off+ln]; buf = buf[off+ln:]
+                            if mask:
+                                payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+                            if op == 0x8:
+                                try: self._send_ws(payload, 0x8)
+                                except Exception: pass
+                                return
+                            elif op == 0x9:
+                                try: self._send_ws(payload, 0xA)
+                                except Exception: pass
+                            elif op == 0xA:
+                                pass
+                            else:
+                                try: s.sendall(payload)
+                                except Exception: return
+        except Exception as e:
+            sys.stderr.write("[host-novnc] ws error: %s\n" % e)
+        finally:
+            try: s.close()
+            except Exception: pass
+
+class Server(http.server.ThreadingHTTPServer):
+    allow_reuse_address=True; daemon_threads=True
+
+if __name__=="__main__":
+    Server(("0.0.0.0",LISTEN_PORT),Handler).serve_forever()
+
+PYEOF
+		ALPINE_LIB="/home/container/.tmp/alpine/rootfs/lib"
+		{
+			echo "=== proxy launch $(date) ==="
+			echo "PROOT_DIR=$PROOT_DIR PWD=$(pwd)"
+			ls -la "$PROOT_DIR" 2>&1 | head -20
+			ls -la "$PROOT_DIR/rootfs/usr/bin/python3" 2>&1
+			ls -la "$PROOT_DIR/rootfs/root/novnc/index.html" 2>&1
+		} > /home/container/host_novnc.log 2>&1
+		nohup "$PROOT_DIR/proot" -S "$PROOT_DIR/rootfs" -b /proc -b /sys -b /etc/resolv.conf:/etc/resolv.conf \
+			--cwd=/root \
+			/usr/bin/env -i PATH=/usr/bin:/bin HOME=/root LD_LIBRARY_PATH="$ALPINE_LIB" \
+			CM_PASS="$CM_PASS" CM_USER="$CM_USER" \
+			/usr/bin/python3 /root/host_novnc_proxy.py /root/novnc "${_CM_PORT}" 5901 >> /home/container/host_novnc.log 2>&1 &
+		echo "✅ 宿主 noVNC 代理已启动（端口 ${_CM_PORT}）"
+		rm -f /home/container/diag_noVNC.sh
+		(
+			sleep 3
+			{
+				echo "=== $(date) CM_PASS self-check ==="
+				curl -sS -o /dev/null -w 'LOCAL_AUTH=%{http_code}\n' -u "${CM_USER:-chromium}:${CM_PASS}" "http://127.0.0.1:${_CM_PORT}/"
+				curl -sS -o /tmp/novnc_verify_body -w 'PUBLIC_AUTH=%{http_code}\n' -u "${CM_USER:-chromium}:${CM_PASS}" "https://game-godlike-guog-chrome.dora.cc.cd/"
+				grep -io 'noVNC' /tmp/novnc_verify_body 2>/dev/null | head -1
+				curl -sS -o /dev/null -w 'PUBLIC_NOAUTH=%{http_code}\n' "https://game-godlike-guog-chrome.dora.cc.cd/"
+			} > /home/container/novnc_verify.txt 2>&1
+		) &
+		wait
 	fi
 }
 
