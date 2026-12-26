@@ -119,7 +119,7 @@ run_remote() {
 	if [ -z "${PROOT_DIR}" ]; then
 		source /home/container/.bashrc 2>/dev/null || true
 	fi
-	if [ -z "${PROOT_DIR}" ] || [ ! -d "${PROOT_DIR}" ]; then
+	if [ -z "${PROOT_DIR}" ] || [ ! -d "${PROOT_DIR}" ] || [ ! -x "${PROOT_DIR}/proot" ] || [ ! -d "${PROOT_DIR}/rootfs/root" ]; then
 		setgamehostproot
 	fi
 
@@ -245,15 +245,17 @@ start_services() {
   sed -i "1a export DISPLAY=:1" /etc/service/chromium-browser/run
 
   basedir=$(pwd)
-  if [ ! -d "./novnc" ]; then
+  if [ ! -f "./novnc/index.html" ] && [ ! -f "./novnc/vnc.html" ]; then
     echo "📦 下载 noVNC..."
-    if timeout 10s git clone --depth=1 https://github.com/novnc/noVNC.git ./novnc 2>/dev/null; then
+    if timeout 10s git clone --depth=1 https://github.com/novnc/noVNC.git ./novnc 2>/dev/null && [ -f ./novnc/vnc.html ]; then
       echo "✅ noVNC 克隆成功"
     else
-      wget -O noVNC.tar.gz https://gbjs.serv00.net/tar/noVNC-1.6.0.tar.gz
+      rm -rf ./novnc
+      wget -O /tmp/noVNC-1.6.0.tar.gz https://gbjs.serv00.net/tar/noVNC-1.6.0.tar.gz
       mkdir -p novnc
-      tar -xzf noVNC.tar.gz -C ./novnc --strip-components=1
-      rm noVNC.tar.gz
+      tar -xzf /tmp/noVNC-1.6.0.tar.gz -C ./novnc --strip-components=1 || true
+      rm -f /tmp/noVNC-1.6.0.tar.gz
+      echo "✅ noVNC 备用包解压完成"
     fi
   else
     echo "✅ noVNC 已存在，跳过下载"
@@ -319,7 +321,16 @@ INNEREOF
 		[ -d \$HOME ]   || mkdir -p \$HOME
 		command -v curl >/dev/null 2>&1 || apk add --no-cache curl bash
 		sh /root/runchrome_runit.sh \"$1\" 2>&1
+		i=0
+		while [ "$i" -lt 60 ]; do
+			if curl -sSI -m 2 "http://127.0.0.1:\${CM_PORT:-9020}/index.html" 2>/dev/null | grep -q 'HTTP/1.1'; then
+				break
+			fi
+			i=$((i + 1))
+			sleep 1
+		done
 		echo '__CHROME_DONE__'
+		exec sleep infinity
 		" > /tmp/cm_pipe 2>&1 &
 
 	echo "🔧 [Chrome] 正在初始化，等待服务就绪..."
